@@ -53,6 +53,7 @@ class SeasonalOverlay {
         this.density = 45;
         this.fps = 30;
         this.windowInteraction = true;
+        this.accumulation = 50;
         this.pauseOnFullscreen = true;
     }
 
@@ -125,6 +126,7 @@ class SeasonalOverlay {
         this.settings.bind('density', 'density', this._onVisualSettingsChanged.bind(this));
         this.settings.bind('fps', 'fps', this._onFpsChanged.bind(this));
         this.settings.bind('window-interaction', 'windowInteraction', this._onVisualSettingsChanged.bind(this));
+        this.settings.bind('accumulation', 'accumulation', this._onVisualSettingsChanged.bind(this));
         this.settings.bind('pause-on-fullscreen', 'pauseOnFullscreen', this._onVisualSettingsChanged.bind(this));
     }
 
@@ -167,7 +169,8 @@ class SeasonalOverlay {
         return {
             opacity: Math.max(0.1, Math.min(1.0, this.opacity / 100.0)),
             density: Math.max(0.1, Math.min(1.0, this.density / 100.0)),
-            windowInteraction: Boolean(this.windowInteraction)
+            windowInteraction: Boolean(this.windowInteraction),
+            accumulation: Math.max(0.1, Math.min(1.0, this.accumulation / 100.0))
         };
     }
 

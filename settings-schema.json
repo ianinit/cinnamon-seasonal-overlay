@@ -57,6 +57,15 @@
         "description": "Window-top interaction",
         "tooltip": "Enable snow accumulation, rain splashes, leaf resting, and firefly landing on visible window top edges."
     },
+    "accumulation": {
+        "type": "scale",
+        "default": 50,
+        "min": 10,
+        "max": 100,
+        "step": 5,
+        "description": "Snow accumulation (%)",
+        "tooltip": "Controls how deep snow piles up on window tops and the bottom of the screen. Even at 100%, drifts remain naturally contoured."
+    },
     "pause-on-fullscreen": {
         "type": "switch",
         "default": true,

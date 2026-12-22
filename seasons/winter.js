@@ -3,10 +3,11 @@
 const Cairo = imports.cairo;
 
 const CELL_SIZE = 4;
-const MAX_WINDOW_DEPTH = 14;
-const MAX_BOTTOM_DEPTH = 18;
 const MAX_SCATTER_PER_WINDOW = 60;
 const MAX_SCATTER_TOTAL = 240;
+const MAX_SLOPE = 1.25; // max height diff per CELL_SIZE (~17 deg natural snow slope)
+const DEPOSIT_KERNEL = [0.06, 0.18, 0.35, 0.55, 0.35, 0.18, 0.06];
+const DEPOSIT_HALF = 3;
 
 /**
  * Winter renderer: soft falling snow with sine-wave wind drift, 1D heightmap
@@ -20,12 +21,15 @@ class WinterRenderer {
         this.options = Object.assign({
             opacity: 0.5,
             density: 0.45,
-            windowInteraction: true
+            windowInteraction: true,
+            accumulation: 0.5
         }, options);
 
         this.flakes = [];
         this.scatter = [];
         this.time = 0;
+        this._relaxAccum = 0;
+        this._bottomSeed = Math.random() * Math.PI * 2;
 
         // Map<windowId, { id, x, y, width, heights: Float32Array }>
         this.windowBanks = new Map();
@@ -36,6 +40,16 @@ class WinterRenderer {
         this._lastBottomBounds = [{ x: 0, x2: this.width, y: this.height }];
 
         this._syncFlakeCount();
+    }
+
+    _maxWindowDepth() {
+        const acc = Math.max(0.1, Math.min(1.0, this.options.accumulation));
+        return 4 + acc * 14; // 5.4px @ 10%, 11px @ 50%, 18px @ 100%
+    }
+
+    _maxBottomDepth() {
+        const acc = Math.max(0.1, Math.min(1.0, this.options.accumulation));
+        return 5 + acc * 17; // 6.7px @ 10%, 13.5px @ 50%, 22px @ 100%
     }
 
     _targetCount() {
@@ -88,6 +102,7 @@ class WinterRenderer {
                 x: surface.fullX,
                 y: surface.y,
                 width: surface.fullWidth,
+                seed: ((surface.id * 2.399963) % (Math.PI * 2)),
                 heights: new Float32Array(cells)
             };
             this.windowBanks.set(surface.id, bank);
@@ -95,16 +110,83 @@ class WinterRenderer {
         return bank;
     }
 
-    _depositSnow(heights, index, amount, maxDepth) {
-        if (index < 0 || index >= heights.length) {
+    _driftCap(worldX, seed, maxDepth) {
+        const phase = this.time * 0.012; // imperceptibly slow shifting dunes over time
+        const wave =
+            0.50 * Math.sin(worldX * 0.011 + seed + phase) +
+            0.30 * Math.sin(worldX * 0.027 + seed * 1.7 + 1.3 - phase * 0.7) +
+            0.20 * Math.sin(worldX * 0.053 + seed * 0.6 + 2.9 + phase * 1.3);
+        // Always undulates between ~38% and 100% of maxDepth — never a flat line
+        return maxDepth * (0.69 + 0.31 * wave);
+    }
+
+    _depositSnow(heights, index, amount, maxDepth, baseX, seed) {
+        const len = heights.length;
+        if (index < 0 || index >= len) {
             return;
         }
-        heights[index] = Math.min(maxDepth, heights[index] + amount);
-        if (index > 0) {
-            heights[index - 1] = Math.min(maxDepth, heights[index - 1] + amount * 0.45);
+        for (let k = -DEPOSIT_HALF; k <= DEPOSIT_HALF; k++) {
+            const idx = index + k;
+            if (idx >= 0 && idx < len) {
+                const cap = this._driftCap(baseX + idx * CELL_SIZE, seed, maxDepth);
+                if (heights[idx] < cap) {
+                    const headroom = (cap - heights[idx]) / cap;
+                    heights[idx] = Math.min(cap, heights[idx] + amount * DEPOSIT_KERNEL[k + DEPOSIT_HALF] * (0.35 + 0.65 * headroom));
+                }
+            }
         }
-        if (index + 1 < heights.length) {
-            heights[index + 1] = Math.min(maxDepth, heights[index + 1] + amount * 0.45);
+    }
+
+    _relaxHeights(heights, taperEdges, baseX, seed, maxDepth) {
+        const len = heights.length;
+        if (len < 2) {
+            return;
+        }
+
+        // Only trim excess above the rolling contour; ultra-slow compaction below it
+        // so normal snowfall always piles up visibly into a soft blanket.
+        for (let i = 0; i < len; i++) {
+            const h = heights[i];
+            if (h <= 0) {
+                continue;
+            }
+            const cap = this._driftCap(baseX + i * CELL_SIZE, seed, maxDepth);
+            const excess = h - cap;
+            if (excess > 0) {
+                heights[i] = Math.max(cap, h - (0.04 + excess * 0.06));
+            } else {
+                heights[i] = Math.max(0, h - 0.0004);
+            }
+        }
+
+        // Forward + backward angle-of-repose slumping so snow never forms cliffs or spikes
+        for (let i = 0; i < len - 1; i++) {
+            const diff = heights[i] - heights[i + 1];
+            if (diff > MAX_SLOPE) {
+                const move = (diff - MAX_SLOPE) * 0.42;
+                heights[i] -= move;
+                heights[i + 1] += move;
+            }
+        }
+        for (let i = len - 1; i > 0; i--) {
+            const diff = heights[i] - heights[i - 1];
+            if (diff > MAX_SLOPE) {
+                const move = (diff - MAX_SLOPE) * 0.42;
+                heights[i] -= move;
+                heights[i - 1] += move;
+            }
+        }
+
+        // Subtle smoothing pass to soften remaining micro-bumps
+        for (let i = 1; i < len - 1; i++) {
+            const avg = (heights[i - 1] + heights[i] * 2 + heights[i + 1]) * 0.25;
+            heights[i] += (avg - heights[i]) * 0.18;
+        }
+
+        // Naturally round off the left/right edges of window banks
+        if (taperEdges) {
+            heights[0] *= 0.85;
+            heights[len - 1] *= 0.85;
         }
     }
 
@@ -225,6 +307,8 @@ class WinterRenderer {
         const bounds = (bottomBounds && bottomBounds.length > 0)
             ? bottomBounds
             : [{ x: 0, x2: this.width, y: this.height }];
+        const maxWindowDepth = this._maxWindowDepth();
+        const maxBottomDepth = this._maxBottomDepth();
 
         this._lastSurfaces = surfaces;
         this._lastBottomBounds = bounds;
@@ -277,7 +361,7 @@ class WinterRenderer {
 
                         if (prevY <= surf.y + 2 && f.y >= hitY) {
                             const targetBank = this._getOrCreateWindowBank(surf);
-                            this._depositSnow(targetBank.heights, idx, 0.55 + f.radius * 0.25, MAX_WINDOW_DEPTH);
+                            this._depositSnow(targetBank.heights, idx, 0.55 + f.radius * 0.25, maxWindowDepth, targetBank.x, targetBank.seed);
                             this.flakes[i] = this._createFlake(false);
                             landed = true;
                             break;
@@ -295,8 +379,18 @@ class WinterRenderer {
             const bIdx = Math.floor(f.x / CELL_SIZE);
             const bH = (bIdx >= 0 && bIdx < this.bottomHeights.length) ? this.bottomHeights[bIdx] : 0;
             if (f.y + f.radius >= bottomY - bH * 0.65) {
-                this._depositSnow(this.bottomHeights, bIdx, 0.45 + f.radius * 0.2, MAX_BOTTOM_DEPTH);
+                this._depositSnow(this.bottomHeights, bIdx, 0.45 + f.radius * 0.2, maxBottomDepth, 0, this._bottomSeed);
                 this.flakes[i] = this._createFlake(false);
+            }
+        }
+
+        // Periodically relax snow banks for natural rounded drifts & slopes
+        this._relaxAccum += dt;
+        if (this._relaxAccum >= 0.09) {
+            this._relaxAccum = 0;
+            this._relaxHeights(this.bottomHeights, false, 0, this._bottomSeed, maxBottomDepth);
+            for (const bank of this.windowBanks.values()) {
+                this._relaxHeights(bank.heights, true, bank.x, bank.seed, maxWindowDepth);
             }
         }
 
@@ -332,7 +426,7 @@ class WinterRenderer {
                         const hitY = surf.y - currentH * 0.65;
                         if (prevY <= surf.y + 4 && p.y >= hitY) {
                             const targetBank = this._getOrCreateWindowBank(surf);
-                            this._depositSnow(targetBank.heights, idx, p.amount, MAX_WINDOW_DEPTH);
+                            this._depositSnow(targetBank.heights, idx, p.amount, maxWindowDepth, targetBank.x, targetBank.seed);
                             this.scatter.splice(i, 1);
                             landed = true;
                             break;
@@ -350,7 +444,7 @@ class WinterRenderer {
                 const bIdx = Math.floor(p.x / CELL_SIZE);
                 const bH = (bIdx >= 0 && bIdx < this.bottomHeights.length) ? this.bottomHeights[bIdx] : 0;
                 if (p.y + p.radius >= bottomY - bH * 0.65) {
-                    this._depositSnow(this.bottomHeights, bIdx, p.amount, MAX_BOTTOM_DEPTH);
+                    this._depositSnow(this.bottomHeights, bIdx, p.amount, maxBottomDepth, 0, this._bottomSeed);
                     this.scatter.splice(i, 1);
                 }
             }
@@ -361,28 +455,76 @@ class WinterRenderer {
         if (count < 2) {
             return;
         }
-        let hasSnow = false;
-        for (let i = 0; i < count; i++) {
-            if (heights[offsetCells + i] > 0.35) {
-                hasSnow = true;
+
+        const minVisible = 0.12;
+        const end = offsetCells + count;
+        let i = offsetCells;
+
+        while (i < end) {
+            // Skip bare cells so no white line ever appears where snow hasn't landed
+            while (i < end && heights[i] <= minVisible) {
+                i++;
+            }
+            if (i >= end) {
                 break;
             }
-        }
-        if (!hasSnow) {
-            return;
-        }
 
-        cr.newPath();
-        cr.moveTo(startX, baseY + 1);
-        for (let i = 0; i < count; i++) {
-            const h = heights[offsetCells + i];
-            const px = startX + i * CELL_SIZE;
-            cr.lineTo(px, baseY - h);
+            const runStart = i;
+            let maxH = 0;
+            while (i < end && heights[i] > minVisible) {
+                if (heights[i] > maxH) {
+                    maxH = heights[i];
+                }
+                i++;
+            }
+            const runEnd = i - 1;
+            const runLen = runEnd - runStart + 1;
+            if (maxH <= 0.2 || runLen < 1) {
+                continue;
+            }
+
+            // Expand one cell outward on each side (clamped to segment) so the mound feathers smoothly to baseY
+            const padStart = Math.max(offsetCells, runStart - 1);
+            const padEnd = Math.min(end - 1, runEnd + 1);
+            const x0 = startX + (padStart - offsetCells) * CELL_SIZE;
+
+            cr.newPath();
+            cr.moveTo(x0, baseY);
+            cr.lineTo(x0, baseY - heights[padStart]);
+
+            let prevX = x0;
+            let prevY = baseY - heights[padStart];
+            for (let j = padStart + 1; j < padEnd; j++) {
+                const px = startX + (j - offsetCells) * CELL_SIZE;
+                const py = baseY - heights[j];
+                const nextX = startX + (j + 1 - offsetCells) * CELL_SIZE;
+                const nextY = baseY - heights[j + 1];
+                const midX = (prevX + px) * 0.5;
+                const midY = (prevY + py) * 0.5;
+                const endX = (px + nextX) * 0.5;
+                const endY = (py + nextY) * 0.5;
+                const cp1x = midX + (2 / 3) * (px - midX);
+                const cp1y = midY + (2 / 3) * (py - midY);
+                const cp2x = endX + (2 / 3) * (px - endX);
+                const cp2y = endY + (2 / 3) * (py - endY);
+                cr.curveTo(cp1x, cp1y, cp2x, cp2y, endX, endY);
+                prevX = px;
+                prevY = py;
+            }
+
+            const lastX = startX + (padEnd - offsetCells) * CELL_SIZE;
+            cr.lineTo(lastX, baseY - heights[padEnd]);
+            cr.lineTo(lastX, baseY);
+            cr.closePath();
+
+            // Soft vertical gradient: crisp bright snow crest fading to pale cool base
+            const grad = new Cairo.LinearGradient(0, baseY - maxH, 0, baseY);
+            grad.addColorStopRGBA(0.0, 0.98, 0.99, 1.0, alpha);
+            grad.addColorStopRGBA(0.65, 0.91, 0.95, 1.0, alpha * 0.92);
+            grad.addColorStopRGBA(1.0, 0.82, 0.88, 0.96, alpha * 0.78);
+            cr.setSource(grad);
+            cr.fill();
         }
-        cr.lineTo(startX + (count - 1) * CELL_SIZE, baseY + 1);
-        cr.closePath();
-        cr.setSourceRGBA(0.94, 0.97, 1.0, alpha);
-        cr.fill();
     }
 
     _drawCrystalFlake(cr, f, alpha) {
